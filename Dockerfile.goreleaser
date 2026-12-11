@@ -1,0 +1,10 @@
+# Publishes a Dockerfile for goreleaser's `dockers:` block.
+# The binary is injected by goreleaser as /mergecheck — do not build it here.
+FROM gcr.io/distroless/static-debian12:nonroot
+
+LABEL org.opencontainers.image.source="https://github.com/blagawuga/mergecheck"
+LABEL org.opencontainers.image.description="Do these branches pass when merged together?"
+
+COPY mergecheck /usr/local/bin/mergecheck
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/mergecheck"]
