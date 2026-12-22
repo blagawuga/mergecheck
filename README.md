@@ -17,15 +17,22 @@ $ mergecheck feat-a feat-b
   merged commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
   test: make test (from Makefile)
 
-  ✖ combined suite failed in 1.2s
+  ✖ combined suite failed
 
   failing tests
     ✖ TestBuild
 
+  output (last lines)
+    │ --- FAIL: TestBuild
+    │ ./app.go:3:28: undefined: helper
+
   attribution
+    ✔ main without the branches (0.2s)
+    ✔ feat-a alone (0.4s)
+    ✔ feat-b alone (0.4s)
     ✖ feat-a + feat-b — TestBuild (0.4s)
 
-  ✖ combined suite failed (exit 1)
+  ✖ branches that pass alone fail together (exit 1)
 ```
 
 ## Why this exists
@@ -76,12 +83,18 @@ mergecheck feat-a feat-b              # merge both, run the suite, verdict
 mergecheck feat-a feat-b --dry-run    # merge only, no tests
 mergecheck feat-a feat-b --json
 mergecheck a b c --base main --timeout 10m
+mergecheck --worktrees                # every branch checked out in a worktree
 ```
+
+The features below that are not in the v0.1.0 release need a build from source:
+`--worktrees`, `setup`, `copy`, and testing the base and each branch before
+blaming a pair.
 
 | flag | meaning |
 | --- | --- |
 | `--base REF` | base to merge onto (default: the repo's default branch) |
-| `--timeout DUR` | kill the suite after `DUR` (e.g. `10m`); a timeout is exit 1 |
+| `--worktrees` | also take the branch of every git worktree that has commits the base lacks |
+| `--timeout DUR` | kill setup or tests after `DUR` (e.g. `10m`), each run; a timeout is exit 1 |
 | `--dry-run` | merge the branches but do not run the tests |
 | `--json` | machine-readable output |
 | `--color MODE` | `auto` \| `always` \| `never` |
@@ -97,22 +110,37 @@ ref, or merge conflict.
 3. Merges each branch in order with `git merge --no-ff --no-commit` and commits
    the result. On conflict it names the branches and the conflicting files and
    exits `2`.
-4. Runs the repo's test command once, in that worktree.
+4. Copies the `copy` paths in, runs `setup`, then runs the repo's test command,
+   all in that worktree.
 5. **Pass** → exit `0`, printing the merged commit tested and the wall time.
-   **Fail** → exit `1`, then re-runs each pair of branches to name the pair and
-   the failing test names.
+   **Fail** → exit `1`, showing the end of the output, then working out who is
+   responsible:
+   - the base without any branch. If that fails, no branch is blamed.
+   - each branch alone.
+   - each pair of the branches that pass alone.
 6. Cleans up on every exit path, including `SIGINT`. A timeout produces an
    explicit `timed out` verdict — never a silent pass.
 
-### Choosing the test command
+### Configuration
 
-`.mergecheck.toml` wins:
+`.mergecheck.toml`, committed on the base branch:
 
 ```toml
-test = "pnpm test"
+setup = "npm ci"            # run in the scratch tree before the tests
+test  = "npm test"
+copy  = [".env"]            # untracked files or folders to carry over
 ```
 
-Otherwise the first of these present in the tree decides:
+The scratch tree holds only committed files, so ignored ones such as
+`node_modules` or `.env` are missing unless `setup` creates them or `copy` brings
+them from your checkout.
+
+The base branch's copy of this file wins, so a branch cannot change how it is
+judged. If the base has none, the merged branches' copy is used and mergecheck
+warns you. It also warns when branches change the `test` script in
+`package.json`. It does not detect other ways a branch can weaken its own tests.
+
+Without a `test` key, the first of these present in the merged tree decides:
 
 | file | command |
 | --- | --- |
@@ -120,6 +148,12 @@ Otherwise the first of these present in the tree decides:
 | `go.mod` | `go test ./...` |
 | `Makefile` | `make test` |
 | `Cargo.toml` | `cargo test` |
+
+### Use it from a coding agent
+
+[`skills/mergecheck/SKILL.md`](skills/mergecheck/SKILL.md) teaches an agent when
+to run mergecheck and how to read the result. For Claude Code, copy that folder
+into your project's `.claude/skills/`.
 
 ### JSON output
 
@@ -135,6 +169,13 @@ Otherwise the first of these present in the tree decides:
   "merged_commit": "1a2b3c4…",
   "duration_ms": 1234,
   "failures": ["TestBuild"],
+  "output_tail": "--- FAIL: TestBuild\n…",
+  "base_run": { "branches": [], "verdict": "pass", "duration_ms": 201 },
+  "singles": [
+    { "branches": ["feat-a"], "verdict": "pass", "duration_ms": 398 },
+    { "branches": ["feat-b"], "verdict": "pass", "duration_ms": 402 }
+  ],
+  "message": "branches that pass alone fail together",
   "pairs": [
     { "branches": ["feat-a", "feat-b"], "verdict": "fail", "failures": ["TestBuild"], "duration_ms": 412 }
   ]
@@ -153,22 +194,22 @@ touches your real checkout.
 
 ## What this does not do
 
-`mergecheck` is a focused v0.1. Known limits, stated plainly:
+`mergecheck` is a focused tool. Known limits, stated plainly:
 
-* **Pairwise attribution only.** A failure that needs *three* branches together
-  (no pair reproduces it) is reported as a combined failure, but no pair is
-  named. It does not search triples.
-* **It does not test single branches against the base during attribution.** If a
-  branch is already broken on the base, the pair it appears in will be blamed.
-* **Failing-test extraction is heuristic.** It recognises the common runner
-  formats (`--- FAIL:` for Go, `FAILED` for pytest, `not ok` for TAP, `✕` for
-  jest, and a generic `FAIL:`). An unrecognised runner still gets a verdict and
-  the raw output tail, but not named tests.
+* **Attribution stops at pairs.** A failure that needs three branches together is
+  reported, but no culprit is named. A flaky test can look the same.
+* **A failure costs more runs.** The base, each branch and each pair are tested,
+  and `setup` runs every time.
+* **Failing-test extraction is heuristic.** It reads Go, pytest, Cargo, Jest,
+  Vitest, Mocha, Node's test runner, TAP and a generic `FAIL:`. An unrecognised
+  runner still gets a verdict and the end of the output, but no test names.
+* **Copied symlinks stay symlinks.** If one in a `copy` path points back into your
+  checkout, the tests can write through it.
 * **The test command runs through a shell** (`sh -c` on Unix, `cmd /C` on
   Windows). It is a shell line, not a sandbox. `mergecheck` runs your suite the
   same way you would.
-* **`.mergecheck.toml` is parsed by a tiny hand-written reader** that pulls out
-  one `test = "…"` key. It is not a general TOML parser.
+* **`.mergecheck.toml` is parsed by a tiny hand-written reader** for the `test`,
+  `setup` and `copy` keys. It is not a general TOML parser.
 * **No remote refs are fetched.** Branches must already exist locally.
 * **It does not push, tag, or open a PR.** It only reports.
 * **Merge commits are authored as `mergecheck <mergecheck@localhost>`** in the

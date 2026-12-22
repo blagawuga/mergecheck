@@ -234,3 +234,51 @@ func CommitMerge(ctx context.Context, dir, message string) error {
 	_, err := Run(ctx, dir, args...)
 	return err
 }
+
+// ShowFile returns the content of path as committed at rev. ok is false when the
+// file does not exist there.
+func ShowFile(ctx context.Context, repo, rev, path string) (content string, ok bool) {
+	out, err := Output(ctx, repo, "show", rev+":"+path)
+	if err != nil {
+		return "", false
+	}
+	return out, true
+}
+
+// IsAncestor reports whether commit a is already contained in commit b.
+func IsAncestor(ctx context.Context, repo, a, b string) bool {
+	_, err := Output(ctx, repo, "merge-base", "--is-ancestor", a, b)
+	return err == nil
+}
+
+// Worktree is a checkout with a branch on it.
+type Worktree struct {
+	Path   string
+	Branch string
+}
+
+// BranchWorktrees lists the worktrees that have a branch checked out. Detached
+// worktrees, including mergecheck's own scratch ones, are left out.
+func BranchWorktrees(ctx context.Context, repo string) ([]Worktree, error) {
+	out, err := Output(ctx, repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	var list []Worktree
+	var path string
+	for _, line := range strings.Split(out, "\n") {
+		if s, ok := strings.CutPrefix(line, "worktree "); ok {
+			path = strings.TrimSpace(s)
+		} else if s, ok := strings.CutPrefix(line, "branch refs/heads/"); ok {
+			list = append(list, Worktree{Path: path, Branch: strings.TrimSpace(s)})
+		}
+	}
+	return list, nil
+}
+
+// Dirty reports whether the checkout at dir has uncommitted or untracked files.
+// It does not take the index lock, so it cannot disturb a running agent.
+func Dirty(ctx context.Context, dir string) bool {
+	out, err := Output(ctx, dir, "--no-optional-locks", "status", "--porcelain")
+	return err == nil && strings.TrimSpace(out) != ""
+}

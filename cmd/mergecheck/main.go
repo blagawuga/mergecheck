@@ -66,6 +66,7 @@ func realMain(args []string) int {
 		base      string
 		timeout   time.Duration
 		dryRun    bool
+		worktrees bool
 		jsonOut   bool
 		colorMode = "auto"
 		branches  []string
@@ -76,6 +77,8 @@ func realMain(args []string) int {
 		switch {
 		case a == "--dry-run":
 			dryRun = true
+		case a == "--worktrees":
+			worktrees = true
 		case a == "--json":
 			jsonOut = true
 		case a == "--no-color":
@@ -125,7 +128,7 @@ func realMain(args []string) int {
 		}
 	}
 
-	if len(branches) == 0 {
+	if len(branches) == 0 && !worktrees {
 		usage(os.Stderr)
 		return run.ExitUsage
 	}
@@ -151,6 +154,7 @@ func realMain(args []string) int {
 		Base:        base,
 		Timeout:     timeout,
 		DryRun:      dryRun,
+		Worktrees:   worktrees,
 		JSON:        jsonOut,
 		Color:       colorEnabled(colorMode),
 		Version:     version,
@@ -189,6 +193,7 @@ func usage(w io.Writer) {
 
 USAGE
   mergecheck <branch> <branch> [...]        merge, run the suite, verdict
+  mergecheck --worktrees                    every branch checked out in a worktree
   mergecheck a b c --base main --timeout 10m
   mergecheck a b --dry-run                  merge only, no tests
   mergecheck a b --json                     machine-readable output
@@ -196,7 +201,8 @@ USAGE
 
 FLAGS
   --base REF          base to merge onto (default: the repo's default branch)
-  --timeout DUR       kill the suite after DUR (e.g. 10m); a timeout is exit 1
+  --worktrees         also take the branch of every git worktree
+  --timeout DUR       kill setup or tests after DUR (e.g. 10m); a timeout is exit 1
   --dry-run           merge the branches but do not run the tests
   --json              emit JSON instead of human output
   --color MODE        auto | always | never
@@ -206,6 +212,11 @@ TEST COMMAND
   .mergecheck.toml with  test = "pnpm test"  wins; otherwise auto-detected from
   package.json (npm test), go.mod (go test ./...), Makefile (make test),
   Cargo.toml (cargo test).
+
+SCRATCH TREE
+  Ignored files are not there. In .mergecheck.toml on the base branch:
+    setup = "npm ci"      run before the tests
+    copy  = [".env"]      carried over from your checkout
 
 EXIT CODES
   0 pass   1 tests failed or timed out   2 usage, missing ref, or merge conflict
