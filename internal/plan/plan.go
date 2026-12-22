@@ -5,6 +5,7 @@
 package plan
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,23 +32,65 @@ type TestCommand struct {
 }
 
 // DetectTestCommand finds the command to run in dir. A .mergecheck.toml `test`
-// key wins; otherwise the first of package.json / go.mod / Makefile / Cargo.toml
-// present decides, in that order.
+// key wins; otherwise DetectTestFile decides.
 func DetectTestCommand(dir string) (TestCommand, bool) {
-	if b, err := os.ReadFile(filepath.Join(dir, ".mergecheck.toml")); err == nil {
+	if b, err := os.ReadFile(filepath.Join(dir, ConfigFile)); err == nil {
 		if cmd, ok := ParseTomlTest(string(b)); ok {
-			return TestCommand{Command: cmd, Source: ".mergecheck.toml"}, true
+			return TestCommand{Command: cmd, Source: ConfigFile}, true
 		}
 	}
-	for _, c := range []struct{ file, cmd string }{
-		{"package.json", "npm test"},
-		{"go.mod", "go test ./..."},
-		{"Makefile", "make test"},
-		{"Cargo.toml", "cargo test"},
-	} {
+	return DetectTestFile(dir)
+}
+
+var testFiles = []struct{ file, cmd string }{
+	{"package.json", "npm test"},
+	{"go.mod", "go test ./..."},
+	{"Makefile", "make test"},
+	{"Cargo.toml", "cargo test"},
+}
+
+// DetectTestFile picks a command from the first of package.json / go.mod /
+// Makefile / Cargo.toml present in dir.
+func DetectTestFile(dir string) (TestCommand, bool) {
+	for _, c := range testFiles {
 		if fileExists(filepath.Join(dir, c.file)) {
 			return TestCommand{Command: c.cmd, Source: c.file}, true
 		}
+	}
+	return TestCommand{}, false
+}
+
+var makeTestTarget = regexp.MustCompile(`(?m)^(?:[\w.-]+[ \t]+)*test(?:[ \t]+[\w.-]+)*[ \t]*::?(?:[^=:]|$)`)
+
+// NpmTestScript returns scripts.test from a package.json, or "".
+func NpmTestScript(packageJSON string) string {
+	var p struct {
+		Scripts map[string]string `json:"scripts"`
+	}
+	_ = json.Unmarshal([]byte(packageJSON), &p)
+	return p.Scripts["test"]
+}
+
+// DetectRunnable is DetectTestFile for a tree that is only readable file by
+// file, and it skips files that define no tests: a package.json without a test
+// script, or a Makefile without a test target.
+func DetectRunnable(read func(name string) (string, bool)) (TestCommand, bool) {
+	for _, c := range testFiles {
+		content, ok := read(c.file)
+		if !ok {
+			continue
+		}
+		switch c.file {
+		case "package.json":
+			if s := NpmTestScript(content); s == "" || strings.Contains(s, "no test specified") {
+				continue
+			}
+		case "Makefile":
+			if !makeTestTarget.MatchString(content) {
+				continue
+			}
+		}
+		return TestCommand{Command: c.cmd, Source: c.file}, true
 	}
 	return TestCommand{}, false
 }
@@ -63,13 +106,17 @@ func fileExists(path string) bool {
 // level or inside a table, and it reads only the quoted value, so trailing
 // comments and '#' inside the value are handled correctly.
 func ParseTomlTest(content string) (string, bool) {
+	return parseString(content, "test")
+}
+
+func parseString(content, key string) (string, bool) {
 	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) != "test" {
+		if !ok || strings.TrimSpace(k) != key {
 			continue
 		}
 		v = strings.TrimSpace(v)
@@ -80,52 +127,11 @@ func ParseTomlTest(content string) (string, bool) {
 		if quote != '"' && quote != '\'' {
 			continue // not a string value
 		}
-		end := -1
-		for i := 1; i < len(v); i++ {
-			if v[i] == '\\' && quote == '"' {
-				i++ // skip the escaped character
-				continue
-			}
-			if v[i] == quote {
-				end = i
-				break
-			}
-		}
+		end := closingQuote(v)
 		if end < 0 {
 			continue // unterminated string
 		}
 		return v[1:end], true
 	}
 	return "", false
-}
-
-// failurePatterns recognise the failing-test lines emitted by the runners
-// mergecheck is likely to meet. Order matters only for readability; results are
-// de-duplicated.
-var failurePatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?m)^--- FAIL:\s+(\S+)`),      // go test
-	regexp.MustCompile(`(?m)^FAIL:\s+(\S+)`),          // generic / mergecheck fixtures
-	regexp.MustCompile(`(?m)^FAILED\s+(\S+)`),         // pytest
-	regexp.MustCompile(`(?m)^not ok \d+\s+-\s+(.+)$`), // TAP
-	regexp.MustCompile(`(?m)^\s*✕\s+(.+)$`),           // jest / vitest
-	regexp.MustCompile(`(?m)^\s*\d+\)\s+(\S+)`),       // jest summary
-}
-
-// ExtractFailures pulls failing test names out of raw test output. It returns a
-// de-duplicated list in first-seen order. An empty result means the output did
-// not match any known runner format; the caller still shows the raw tail.
-func ExtractFailures(output string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, re := range failurePatterns {
-		for _, m := range re.FindAllStringSubmatch(output, -1) {
-			name := strings.TrimSpace(m[1])
-			if name == "" || seen[name] {
-				continue
-			}
-			seen[name] = true
-			out = append(out, name)
-		}
-	}
-	return out
 }

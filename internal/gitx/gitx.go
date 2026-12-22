@@ -140,10 +140,15 @@ func WorktreeAdd(ctx context.Context, repo, dir, ref string) error {
 	return err
 }
 
-// WorktreeRemove force-removes a worktree and prunes the registration. It is
+// WorktreeRemove deletes a scratch worktree and its registration, including one
+// that git left locked and half made because "worktree add" was killed. It is
 // safe to call on a path that was never registered.
 func WorktreeRemove(ctx context.Context, repo, dir string) error {
-	_, err := Run(ctx, repo, "worktree", "remove", "--force", dir)
+	_, err := Run(ctx, repo, "worktree", "remove", "--force", "--force", dir)
+	if err != nil {
+		_, _ = Run(ctx, repo, "worktree", "unlock", dir)
+		_ = os.RemoveAll(dir)
+	}
 	_, _ = Run(ctx, repo, "worktree", "prune")
 	return err
 }
@@ -233,4 +238,53 @@ func CommitMerge(ctx context.Context, dir, message string) error {
 		"commit", "--no-verify", "--no-edit", "-m", message)
 	_, err := Run(ctx, dir, args...)
 	return err
+}
+
+// ShowFile returns the content of path as committed at rev. ok is false when the
+// file does not exist there.
+func ShowFile(ctx context.Context, repo, rev, path string) (content string, ok bool) {
+	out, err := Output(ctx, repo, "show", rev+":"+path)
+	if err != nil {
+		return "", false
+	}
+	return out, true
+}
+
+// IsAncestor reports whether commit a is already contained in commit b.
+func IsAncestor(ctx context.Context, repo, a, b string) bool {
+	_, err := Output(ctx, repo, "merge-base", "--is-ancestor", a, b)
+	return err == nil
+}
+
+// Worktree is one checkout of the repository.
+type Worktree struct {
+	Path   string
+	Head   string
+	Branch string // empty when HEAD is detached
+}
+
+// Worktrees lists every checkout git knows about, including the main one.
+func Worktrees(ctx context.Context, repo string) ([]Worktree, error) {
+	out, err := Output(ctx, repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	var list []Worktree
+	for _, line := range strings.Split(out, "\n") {
+		if s, ok := strings.CutPrefix(line, "worktree "); ok {
+			list = append(list, Worktree{Path: strings.TrimSpace(s)})
+		} else if s, ok := strings.CutPrefix(line, "HEAD "); ok && len(list) > 0 {
+			list[len(list)-1].Head = strings.TrimSpace(s)
+		} else if s, ok := strings.CutPrefix(line, "branch refs/heads/"); ok && len(list) > 0 {
+			list[len(list)-1].Branch = strings.TrimSpace(s)
+		}
+	}
+	return list, nil
+}
+
+// Dirty reports whether the checkout at dir has uncommitted or untracked files.
+// It does not take the index lock, so it cannot disturb a running agent.
+func Dirty(ctx context.Context, dir string) bool {
+	out, err := Output(ctx, dir, "--no-optional-locks", "status", "--porcelain")
+	return err == nil && strings.TrimSpace(out) != ""
 }
