@@ -140,10 +140,15 @@ func WorktreeAdd(ctx context.Context, repo, dir, ref string) error {
 	return err
 }
 
-// WorktreeRemove force-removes a worktree and prunes the registration. It is
+// WorktreeRemove deletes a scratch worktree and its registration, including one
+// that git left locked and half made because "worktree add" was killed. It is
 // safe to call on a path that was never registered.
 func WorktreeRemove(ctx context.Context, repo, dir string) error {
-	_, err := Run(ctx, repo, "worktree", "remove", "--force", dir)
+	_, err := Run(ctx, repo, "worktree", "remove", "--force", "--force", dir)
+	if err != nil {
+		_, _ = Run(ctx, repo, "worktree", "unlock", dir)
+		_ = os.RemoveAll(dir)
+	}
 	_, _ = Run(ctx, repo, "worktree", "prune")
 	return err
 }
@@ -251,26 +256,27 @@ func IsAncestor(ctx context.Context, repo, a, b string) bool {
 	return err == nil
 }
 
-// Worktree is a checkout with a branch on it.
+// Worktree is one checkout of the repository.
 type Worktree struct {
 	Path   string
-	Branch string
+	Head   string
+	Branch string // empty when HEAD is detached
 }
 
-// BranchWorktrees lists the worktrees that have a branch checked out. Detached
-// worktrees, including mergecheck's own scratch ones, are left out.
-func BranchWorktrees(ctx context.Context, repo string) ([]Worktree, error) {
+// Worktrees lists every checkout git knows about, including the main one.
+func Worktrees(ctx context.Context, repo string) ([]Worktree, error) {
 	out, err := Output(ctx, repo, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, err
 	}
 	var list []Worktree
-	var path string
 	for _, line := range strings.Split(out, "\n") {
 		if s, ok := strings.CutPrefix(line, "worktree "); ok {
-			path = strings.TrimSpace(s)
-		} else if s, ok := strings.CutPrefix(line, "branch refs/heads/"); ok {
-			list = append(list, Worktree{Path: path, Branch: strings.TrimSpace(s)})
+			list = append(list, Worktree{Path: strings.TrimSpace(s)})
+		} else if s, ok := strings.CutPrefix(line, "HEAD "); ok && len(list) > 0 {
+			list[len(list)-1].Head = strings.TrimSpace(s)
+		} else if s, ok := strings.CutPrefix(line, "branch refs/heads/"); ok && len(list) > 0 {
+			list[len(list)-1].Branch = strings.TrimSpace(s)
 		}
 	}
 	return list, nil

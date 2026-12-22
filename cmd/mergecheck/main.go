@@ -20,6 +20,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/blagawuga/mergecheck/internal/run"
@@ -136,12 +137,16 @@ func realMain(args []string) int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// SIGINT cancels the context. Every git command and the test run honour it,
+	// SIGINT, SIGTERM and SIGHUP cancel the context. Every git command and the test run honour it,
 	// and the deferred worktree cleanup in the run package still executes, so an
 	// interrupt leaves nothing behind.
 	var interrupted atomic.Bool
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	// Leave SIGHUP alone under nohup, where it is already ignored.
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(sigCh, syscall.SIGHUP)
+	}
 	defer signal.Stop(sigCh)
 	go func() {
 		<-sigCh
@@ -219,6 +224,7 @@ SCRATCH TREE
     copy  = [".env"]      carried over from your checkout
 
 EXIT CODES
-  0 pass   1 tests failed or timed out   2 usage, missing ref, or merge conflict
+  0 pass   1 tests or setup failed or timed out   130 interrupted
+  2 usage, missing ref, merge conflict, bad config, or the run could not be set up
 `, version)
 }

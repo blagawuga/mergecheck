@@ -107,6 +107,12 @@ type project struct {
 	// version on the branches, so a branch cannot change how it is judged.
 	cfg      plan.Config
 	fromBase bool
+	// baseTest is the test command the base defines, empty if it has none. Only
+	// then can a failure be attributed.
+	baseTest plan.TestCommand
+	// shas pins every branch, so that a branch that moves mid-run cannot make
+	// one run disagree with another.
+	shas map[string]string
 	// pinned is set after the combined run, so that every later run uses the
 	// same setup, copy list and test command as the run it is explaining.
 	pinned bool
@@ -153,11 +159,15 @@ func Run(ctx context.Context, opts Options) int {
 	rep.Repo = repo
 
 	// Resolve every ref BEFORE creating any worktree, so a typo cannot leave a
-	// scratch checkout on disk.
+	// scratch checkout on disk. The commit is what gets merged: a name like HEAD
+	// means something else inside the scratch tree.
+	shas := map[string]string{}
 	for _, b := range opts.Branches {
-		if _, err := gitx.ResolveRef(ctx, repo, b); err != nil {
+		sha, err := gitx.ResolveRef(ctx, repo, b)
+		if err != nil {
 			return fail(fmt.Sprintf("branch %q does not exist", b))
 		}
+		shas[b] = sha
 	}
 
 	base := opts.Base
@@ -173,30 +183,45 @@ func Run(ctx context.Context, opts Options) int {
 	}
 	rep.Base = base
 
-	trees, err := gitx.BranchWorktrees(ctx, repo)
+	trees, err := gitx.Worktrees(ctx, repo)
 	if err != nil {
 		return fail(err.Error())
 	}
 	if opts.Worktrees {
-		opts.Branches = withWorktreeBranches(ctx, repo, base, baseSHA, opts.Branches, trees)
+		var skipped []string
+		opts.Branches, skipped = withWorktreeBranches(ctx, repo, base, baseSHA, opts.Branches, trees, shas)
 		rep.Branches = opts.Branches
-		if len(opts.Branches) == 0 {
-			return fail("no worktree has a branch with commits that are not on " + base)
-		}
+		rep.Warnings = append(rep.Warnings, skipped...)
 	}
 	for _, t := range trees {
-		if slices.Contains(opts.Branches, t.Branch) && gitx.Dirty(ctx, t.Path) {
+		// With --worktrees every worktree is in scope, including one whose only
+		// work is not committed yet.
+		if (opts.Worktrees || slices.Contains(opts.Branches, t.Branch)) && gitx.Dirty(ctx, t.Path) {
+			name := t.Branch
+			if name == "" {
+				name = "a detached worktree"
+			}
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf(
-				"%s has uncommitted changes in %s; they are not tested", t.Branch, t.Path))
+				"%s has uncommitted changes in %s; they are not tested", name, t.Path))
 		}
 	}
+	if len(opts.Branches) == 0 {
+		return fail("no worktree has a branch with commits that are not on " + base)
+	}
 
-	pr := &project{repo: repo, baseSHA: baseSHA, timeout: opts.Timeout}
+	pr := &project{repo: repo, baseSHA: baseSHA, timeout: opts.Timeout, shas: shas}
 	if text, ok := gitx.ShowFile(ctx, repo, baseSHA, plan.ConfigFile); ok {
 		pr.fromBase = true
 		if pr.cfg, err = plan.ParseConfig(text); err != nil {
 			return fail(plan.ConfigFile + " on " + base + ": " + err.Error())
 		}
+	}
+	if pr.cfg.Test != "" {
+		pr.baseTest = plan.TestCommand{Command: pr.cfg.Test, Source: plan.ConfigFile}
+	} else {
+		pr.baseTest, _ = plan.DetectRunnable(func(name string) (string, bool) {
+			return gitx.ShowFile(ctx, repo, baseSHA, name)
+		})
 	}
 
 	// The combined run: merge everything, run the suite once.
@@ -257,53 +282,74 @@ func Run(ctx context.Context, opts Options) int {
 }
 
 // withWorktreeBranches appends the branch of every worktree that has something
-// the base does not.
-func withWorktreeBranches(ctx context.Context, repo, base, baseSHA string, branches []string, trees []gitx.Worktree) []string {
-	out := slices.Clone(branches)
+// the base does not, and says which work it had to leave out.
+func withWorktreeBranches(ctx context.Context, repo, base, baseSHA string, branches []string, trees []gitx.Worktree, shas map[string]string) (out, skipped []string) {
+	out = slices.Clone(branches)
 	for _, t := range trees {
-		if t.Branch == base || "origin/"+t.Branch == base || slices.Contains(out, t.Branch) {
+		if slices.Contains(out, t.Branch) || t.Head == "" || gitx.IsAncestor(ctx, repo, t.Head, baseSHA) {
 			continue
 		}
-		sha, err := gitx.ResolveRef(ctx, repo, "refs/heads/"+t.Branch)
-		if err != nil || gitx.IsAncestor(ctx, repo, sha, baseSHA) {
-			continue
+		switch {
+		case t.Branch == "":
+			skipped = append(skipped, fmt.Sprintf("%s has commits on a detached HEAD; they are not tested", t.Path))
+		case t.Branch == base || "origin/"+t.Branch == base:
+			skipped = append(skipped, fmt.Sprintf("%s has commits that are not on %s; they are not tested", t.Branch, base))
+		default:
+			out = append(out, t.Branch)
+			shas[t.Branch] = t.Head
 		}
-		out = append(out, t.Branch)
 	}
-	return out
+	return out, skipped
 }
 
 // attribute works out who is responsible for a failed combination. It tests the
 // base first, then each branch alone, and only then pairs of branches that pass
 // on their own. It fills in rep and returns the headline.
+//
+// It blames nobody unless the base itself defines the test command: a command
+// that only the branches define cannot be expected to run without them.
 func attribute(ctx context.Context, pr *project, branches []string, comb combinationResult, rep *Report) string {
-	// A base with no way to run tests (the branches add it) cannot be blamed.
-	if pr.baseIsTestable(ctx) {
-		b := pr.measure(ctx, nil)
-		rep.BaseRun = &b
-		if ctx.Err() != nil {
-			return ""
-		}
-		if b.Verdict != VerdictPass {
-			return fmt.Sprintf("%s already fails without these branches, so none of them is blamed", rep.Base)
-		}
+	if pr.baseTest.Command == "" {
+		return "the test command exists only on the branches, so no branch is blamed; add it to " + rep.Base
+	}
+	b := pr.measure(ctx, nil)
+	rep.BaseRun = &b
+	if ctx.Err() != nil {
+		return ""
+	}
+	switch b.Verdict {
+	case VerdictPass:
+	case VerdictFail:
+		return fmt.Sprintf("%s already fails without these branches, so none of them is blamed", rep.Base)
+	case VerdictTimeout:
+		return fmt.Sprintf("%s times out without these branches, so none of them is blamed", rep.Base)
+	default:
+		return fmt.Sprintf("%s could not be tested, so no branch is blamed", rep.Base)
 	}
 
 	if len(branches) == 1 {
 		return branches[0] + " fails on its own"
 	}
 
-	var good, bad []string
+	var good, notes []string
+	var bad []string
 	for _, name := range branches {
 		r := pr.measure(ctx, []string{name})
 		rep.Singles = append(rep.Singles, r)
 		if ctx.Err() != nil {
 			return ""
 		}
-		if r.Verdict == VerdictPass {
+		switch r.Verdict {
+		case VerdictPass:
 			good = append(good, name)
-		} else {
+		case VerdictFail:
 			bad = append(bad, name)
+		case VerdictTimeout:
+			notes = append(notes, name+" timed out on its own")
+		case VerdictConflict:
+			notes = append(notes, name+" conflicts with "+rep.Base+" on its own")
+		default:
+			notes = append(notes, name+" could not be tested on its own")
 		}
 	}
 
@@ -321,27 +367,21 @@ func attribute(ctx context.Context, pr *project, branches []string, comb combina
 		if ctx.Err() != nil {
 			return ""
 		}
-		brokenPair = brokenPair || r.Verdict != VerdictPass
+		brokenPair = brokenPair || r.Verdict == VerdictFail
 	}
 
 	switch {
 	case len(bad) == 1:
-		return bad[0] + " fails on its own"
+		notes = append([]string{bad[0] + " fails on its own"}, notes...)
 	case len(bad) > 1:
-		return strings.Join(bad, ", ") + " each fail on their own"
+		notes = append([]string{strings.Join(bad, ", ") + " each fail on their own"}, notes...)
 	case brokenPair:
-		return "branches that pass alone fail together"
+		notes = append([]string{"branches that pass alone fail together"}, notes...)
+	}
+	if len(notes) > 0 {
+		return strings.Join(notes, "; ")
 	}
 	return "no single branch or pair reproduces the failure: it needs three or more branches, or a test is flaky"
-}
-
-// baseIsTestable reports whether the test command means anything on the base.
-func (pr *project) baseIsTestable(ctx context.Context) bool {
-	if pr.test.Source == plan.ConfigFile {
-		return true
-	}
-	_, ok := gitx.ShowFile(ctx, pr.repo, pr.baseSHA, pr.test.Source)
-	return ok
 }
 
 // measure runs one tree and summarises it.
@@ -404,7 +444,7 @@ func (pr *project) run(ctx context.Context, branches []string, dryRun bool) comb
 	}
 
 	for _, b := range branches {
-		if err := gitx.MergeInto(ctx, wt, b); err != nil {
+		if err := gitx.MergeInto(ctx, wt, pr.shas[b]); err != nil {
 			var c *gitx.Conflict
 			if errors.As(err, &c) {
 				res.conflict = c
@@ -479,16 +519,21 @@ func (pr *project) configure(ctx context.Context, wt string, res *combinationRes
 		if mergedErr != nil || normal(string(merged)) != normal(baseText) {
 			res.warnings = append(res.warnings, "the branches change "+plan.ConfigFile+"; the base version is used")
 		}
-	case mergedErr == nil:
+	case mergedErr != nil:
+	case pr.baseTest.Command != "":
+		res.warnings = append(res.warnings, plan.ConfigFile+" is not on the base, so it is ignored; commit it there to use it")
+	default:
 		cfg, err := plan.ParseConfig(string(merged))
 		if err != nil {
 			return fmt.Errorf("%s: %w", plan.ConfigFile, err)
 		}
 		res.cfg = cfg
-		res.warnings = append(res.warnings, plan.ConfigFile+" comes from the branches, not the base; merge it to the base so they cannot change it")
+		res.warnings = append(res.warnings, plan.ConfigFile+" comes from the branches, not the base")
 	}
 
 	switch {
+	case pr.baseTest.Command != "":
+		res.test = pr.baseTest
 	case res.cfg.Test != "":
 		res.test = plan.TestCommand{Command: res.cfg.Test, Source: plan.ConfigFile}
 	default:
@@ -497,12 +542,21 @@ func (pr *project) configure(ctx context.Context, wt string, res *combinationRes
 			return errors.New("no test command found: add .mergecheck.toml with `test = \"…\"`, or a package.json / go.mod / Makefile / Cargo.toml")
 		}
 		res.test = tc
-		if tc.Source == "package.json" {
-			before, ok := gitx.ShowFile(ctx, pr.repo, pr.baseSHA, "package.json")
-			after, err := os.ReadFile(filepath.Join(wt, "package.json"))
-			if ok && err == nil && npmTestScript(before) != npmTestScript(string(after)) {
-				res.warnings = append(res.warnings, "the branches change the test script in package.json")
-			}
+	}
+	if pr.baseTest.Command == "" {
+		res.warnings = append(res.warnings, "the base has no test command, so this one is defined by the branches")
+		return nil
+	}
+
+	// The command is the base's, but these files say what it actually runs.
+	if src := res.test.Source; src == "package.json" || src == "Makefile" {
+		before, _ := gitx.ShowFile(ctx, pr.repo, pr.baseSHA, src)
+		after, _ := os.ReadFile(filepath.Join(wt, src))
+		switch {
+		case src == "package.json" && npmTestScript(before) != npmTestScript(string(after)):
+			res.warnings = append(res.warnings, "the branches change the test script in package.json")
+		case src == "Makefile" && normal(before) != normal(string(after)):
+			res.warnings = append(res.warnings, "the branches change the Makefile that defines the tests")
 		}
 	}
 	return nil
@@ -512,11 +566,7 @@ func (pr *project) configure(ctx context.Context, wt string, res *combinationRes
 func normal(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 func npmTestScript(packageJSON string) string {
-	var p struct {
-		Scripts map[string]string `json:"scripts"`
-	}
-	_ = json.Unmarshal([]byte(packageJSON), &p)
-	return p.Scripts["test"]
+	return plan.NpmTestScript(packageJSON)
 }
 
 // hint points at the usual reason a sound branch fails in a scratch tree.
@@ -536,7 +586,7 @@ func (pr *project) hint(comb combinationResult) string {
 	if len(found) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("your checkout has %s, which the scratch tree does not. If the tests need it, add setup or copy to %s on the base branch",
+	return fmt.Sprintf("your checkout has %s, which the scratch tree does not. If the tests need it, add setup (to install) or copy (for plain files) to %s on the base branch",
 		strings.Join(found, ", "), plan.ConfigFile)
 }
 

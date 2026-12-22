@@ -3,7 +3,9 @@ package run
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"time"
 )
 
@@ -36,8 +38,12 @@ func runTests(ctx context.Context, dir, command string, timeout time.Duration) (
 	cmd.Stderr = &buf
 
 	err := cmd.Run()
+	// Nothing the command left running may outlive the scratch tree.
+	_ = killProc(cmd)
 	output = buf.String()
-	if err == nil {
+	// A suite that exits 0 but leaves a background process holding the output
+	// open has still passed.
+	if err == nil || (errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() && cctx.Err() == nil) {
 		return output, true, false, false
 	}
 	if cctx.Err() == context.DeadlineExceeded {

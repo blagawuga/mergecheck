@@ -6,18 +6,24 @@ description: Check that several git branches still pass their tests when merged 
 # Check branches together with mergecheck
 
 Run this from the repository. It tests committed work only, in a throwaway
-worktree, and never changes the checkout.
+worktree, and leaves the checkout alone.
+
+It needs a build from the source on `main`
+(`go install github.com/blagawuga/mergecheck/cmd/mergecheck@main`). The v0.1.0
+release has no `--worktrees` and gives less detail.
 
 1. Commit the work you want checked. Uncommitted changes are not tested.
 2. Run `mergecheck --worktrees --json`, or name the branches:
-   `mergecheck feat-a feat-b --json`.
+   `mergecheck feat-a feat-b --json`. A worktree with only uncommitted work is
+   not tested; `warnings` names it.
 3. Read `verdict`, `message` and `warnings` before anything else.
 
 | Exit | Meaning | What to do |
 | --- | --- | --- |
 | 0 | The combined tree passes | Say which `merged_commit` was tested |
 | 1 | Tests or setup failed | Read `message`, `output_tail`, `base_run`, `singles`, `pairs` |
-| 2 | Usage error or merge conflict | Fix what `message` names |
+| 2 | Usage error, merge conflict, bad config or setup of the run | Fix what `message` names |
+| 130 | Interrupted | Run it again |
 
 When it fails:
 

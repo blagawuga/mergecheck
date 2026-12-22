@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -20,6 +21,14 @@ type Config struct {
 // quoted strings (which may span lines) for copy.
 func ParseConfig(content string) (Config, error) {
 	var c Config
+	for _, raw := range strings.Split(content, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(raw), "=")
+		k = strings.TrimSpace(k)
+		if v = strings.TrimSpace(v); ok && (k == "test" || k == "setup") &&
+			(v == "" || (v[0] != '"' && v[0] != '\'') || closingQuote(v) < 0) {
+			return c, fmt.Errorf("%s must be a quoted string, e.g. %s = \"npm test\"", k, k)
+		}
+	}
 	c.Test, _ = ParseTomlTest(content)
 	c.Setup, _ = parseString(content, "setup")
 

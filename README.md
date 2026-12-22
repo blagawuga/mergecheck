@@ -86,9 +86,9 @@ mergecheck a b c --base main --timeout 10m
 mergecheck --worktrees                # every branch checked out in a worktree
 ```
 
-The features below that are not in the v0.1.0 release need a build from source:
-`--worktrees`, `setup`, `copy`, and testing the base and each branch before
-blaming a pair.
+This README describes the source on `main`. The v0.1.0 release does not have
+`--worktrees`, `setup`, `copy`, the base-branch config rule, the warnings, the
+output tail, the newer test-name formats, or the base and single-branch checks.
 
 | flag | meaning |
 | --- | --- |
@@ -99,8 +99,9 @@ blaming a pair.
 | `--json` | machine-readable output |
 | `--color MODE` | `auto` \| `always` \| `never` |
 
-Exit codes: `0` pass, `1` tests failed **or timed out**, `2` usage error, missing
-ref, or merge conflict.
+Exit codes: `0` pass, `1` tests or setup failed **or timed out**, `2` usage error,
+missing ref, merge conflict, bad config or a run that could not be set up, `130`
+interrupted.
 
 ### What it does, in order
 
@@ -135,12 +136,16 @@ The scratch tree holds only committed files, so ignored ones such as
 `node_modules` or `.env` are missing unless `setup` creates them or `copy` brings
 them from your checkout.
 
-The base branch's copy of this file wins, so a branch cannot change how it is
-judged. If the base has none, the merged branches' copy is used and mergecheck
-warns you. It also warns when branches change the `test` script in
-`package.json`. It does not detect other ways a branch can weaken its own tests.
+The base branch decides how branches are judged. Its copy of this file wins. If
+it has no such file but does define tests (below), a copy on a branch is ignored.
+Only when the base defines no tests at all is the branches' version used, and
+then mergecheck warns you and blames nobody for a failure.
 
-Without a `test` key, the first of these present in the merged tree decides:
+mergecheck warns when branches change the `test` script in `package.json` or the
+`Makefile` that defines the tests. It does not detect other ways a branch can
+weaken its own tests.
+
+Without a `test` key, the first of these on the base that defines tests decides:
 
 | file | command |
 | --- | --- |
@@ -203,8 +208,9 @@ touches your real checkout.
 * **Failing-test extraction is heuristic.** It reads Go, pytest, Cargo, Jest,
   Vitest, Mocha, Node's test runner, TAP and a generic `FAIL:`. An unrecognised
   runner still gets a verdict and the end of the output, but no test names.
-* **Copied symlinks stay symlinks.** If one in a `copy` path points back into your
-  checkout, the tests can write through it.
+* **Do not `copy` virtualenvs or other folders that record absolute paths.** They
+  can run your checkout's code instead of the merged code. Recreate them with
+  `setup`. Symlinks into your checkout are redirected into the scratch tree.
 * **The test command runs through a shell** (`sh -c` on Unix, `cmd /C` on
   Windows). It is a shell line, not a sandbox. `mergecheck` runs your suite the
   same way you would.

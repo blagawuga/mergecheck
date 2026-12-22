@@ -33,7 +33,7 @@ func copyUntracked(ctx context.Context, repo, wt string, paths []string) (missin
 		if err := os.MkdirAll(filepath.Join(wt, filepath.Dir(rel)), 0o755); err != nil {
 			return nil, err
 		}
-		if err := copyTree(ctx, src, filepath.Join(wt, rel)); err != nil {
+		if err := copyTree(ctx, repo, src, filepath.Join(wt, rel)); err != nil {
 			return nil, err
 		}
 	}
@@ -51,7 +51,7 @@ func noSymlinks(root, rel string) error {
 	return nil
 }
 
-func copyTree(ctx context.Context, src, dst string) error {
+func copyTree(ctx context.Context, repo, src, dst string) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -78,7 +78,7 @@ func copyTree(ctx context.Context, src, dst string) error {
 		case statErr == nil:
 			return nil // the merged tree's version wins
 		case d.Type()&fs.ModeSymlink != 0:
-			link, err := os.Readlink(path)
+			link, err := scratchLink(repo, path)
 			if err != nil {
 				return err
 			}
@@ -88,6 +88,30 @@ func copyTree(ctx context.Context, src, dst string) error {
 		}
 		return nil // sockets, pipes and devices are not copied
 	})
+}
+
+// scratchLink returns the target to give the copy of the symlink at path. A
+// link into the checkout becomes a relative one, so that it lands in the scratch
+// tree and nothing is read from or written to the checkout through it.
+func scratchLink(repo, path string) (string, error) {
+	link, err := os.Readlink(path)
+	if err != nil {
+		return "", err
+	}
+	target := link
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	real, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		return "", err
+	}
+	for _, root := range []string{repo, real} {
+		if rel, err := filepath.Rel(root, target); err == nil && filepath.IsLocal(rel) {
+			return filepath.Rel(filepath.Dir(path), filepath.Join(repo, rel))
+		}
+	}
+	return target, nil // outside the repository
 }
 
 func copyFile(src, dst string) error {

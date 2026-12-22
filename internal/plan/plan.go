@@ -5,8 +5,10 @@
 package plan
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -40,18 +42,55 @@ func DetectTestCommand(dir string) (TestCommand, bool) {
 	return DetectTestFile(dir)
 }
 
+var testFiles = []struct{ file, cmd string }{
+	{"package.json", "npm test"},
+	{"go.mod", "go test ./..."},
+	{"Makefile", "make test"},
+	{"Cargo.toml", "cargo test"},
+}
+
 // DetectTestFile picks a command from the first of package.json / go.mod /
 // Makefile / Cargo.toml present in dir.
 func DetectTestFile(dir string) (TestCommand, bool) {
-	for _, c := range []struct{ file, cmd string }{
-		{"package.json", "npm test"},
-		{"go.mod", "go test ./..."},
-		{"Makefile", "make test"},
-		{"Cargo.toml", "cargo test"},
-	} {
+	for _, c := range testFiles {
 		if fileExists(filepath.Join(dir, c.file)) {
 			return TestCommand{Command: c.cmd, Source: c.file}, true
 		}
+	}
+	return TestCommand{}, false
+}
+
+var makeTestTarget = regexp.MustCompile(`(?m)^(?:[\w.-]+[ \t]+)*test(?:[ \t]+[\w.-]+)*[ \t]*::?(?:[^=:]|$)`)
+
+// NpmTestScript returns scripts.test from a package.json, or "".
+func NpmTestScript(packageJSON string) string {
+	var p struct {
+		Scripts map[string]string `json:"scripts"`
+	}
+	_ = json.Unmarshal([]byte(packageJSON), &p)
+	return p.Scripts["test"]
+}
+
+// DetectRunnable is DetectTestFile for a tree that is only readable file by
+// file, and it skips files that define no tests: a package.json without a test
+// script, or a Makefile without a test target.
+func DetectRunnable(read func(name string) (string, bool)) (TestCommand, bool) {
+	for _, c := range testFiles {
+		content, ok := read(c.file)
+		if !ok {
+			continue
+		}
+		switch c.file {
+		case "package.json":
+			if s := NpmTestScript(content); s == "" || strings.Contains(s, "no test specified") {
+				continue
+			}
+		case "Makefile":
+			if !makeTestTarget.MatchString(content) {
+				continue
+			}
+		}
+		return TestCommand{Command: c.cmd, Source: c.file}, true
 	}
 	return TestCommand{}, false
 }
