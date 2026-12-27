@@ -9,13 +9,14 @@ import (
 	"time"
 )
 
-// runTests executes the repo's test command in dir and reports the outcome.
+// runCommand executes the repo's setup or test command in dir and returns its
+// output and verdict.
 //
-// timedOut is true only when the per-run timeout elapsed; interrupted is true
-// when the parent context was cancelled (SIGINT). The two are distinguished so
-// a timeout can never masquerade as a pass, and an interrupt can never be
-// reported as a timeout.
-func runTests(ctx context.Context, dir, command string, timeout time.Duration) (output string, passed, timedOut, interrupted bool) {
+// The verdict is VerdictTimeout only when the per-run timeout elapsed, and
+// VerdictInterrupted when the parent context was cancelled (SIGINT). The two are
+// distinguished so a timeout can never masquerade as a pass, and an interrupt
+// can never be reported as a timeout.
+func runCommand(ctx context.Context, dir, command string, timeout time.Duration) (output, verdict string) {
 	cctx := ctx
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -44,13 +45,13 @@ func runTests(ctx context.Context, dir, command string, timeout time.Duration) (
 	// A suite that exits 0 but leaves a background process holding the output
 	// open has still passed.
 	if err == nil || (errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() && cctx.Err() == nil) {
-		return output, true, false, false
+		return output, VerdictPass
 	}
 	if cctx.Err() == context.DeadlineExceeded {
-		return output, false, true, false
+		return output, VerdictTimeout
 	}
 	if ctx.Err() != nil {
-		return output, false, false, true
+		return output, VerdictInterrupted
 	}
-	return output, false, false, false
+	return output, VerdictFail
 }

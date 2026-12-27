@@ -128,12 +128,6 @@ func Head(ctx context.Context, repo string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// Porcelain returns `git status --porcelain` verbatim, trailing newline
-// included, so callers can compare it byte-for-byte before and after a run.
-func Porcelain(ctx context.Context, repo string) (string, error) {
-	return Output(ctx, repo, "status", "--porcelain")
-}
-
 // WorktreeAdd creates a detached worktree of repo at dir, checked out at ref.
 func WorktreeAdd(ctx context.Context, repo, dir, ref string) error {
 	_, err := Run(ctx, repo, "worktree", "add", "--detach", "--force", dir, ref)
@@ -151,22 +145,6 @@ func WorktreeRemove(ctx context.Context, repo, dir string) error {
 	}
 	_, _ = Run(ctx, repo, "worktree", "prune")
 	return err
-}
-
-// WorktreeList returns the absolute paths of every worktree git knows about,
-// including the main one.
-func WorktreeList(ctx context.Context, repo string) ([]string, error) {
-	out, err := Output(ctx, repo, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	for _, line := range strings.Split(out, "\n") {
-		if s, ok := strings.CutPrefix(line, "worktree "); ok {
-			paths = append(paths, strings.TrimSpace(s))
-		}
-	}
-	return paths, nil
 }
 
 // Conflict describes a merge that stopped with conflicts.

@@ -12,16 +12,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"regexp"
 	"runtime/debug"
-	"strings"
-	"sync/atomic"
 	"syscall"
-	"time"
 
 	"github.com/blagawuga/mergecheck/internal/run"
 )
@@ -63,110 +62,59 @@ func main() {
 }
 
 func realMain(args []string) int {
-	var (
-		base      string
-		timeout   time.Duration
-		dryRun    bool
-		worktrees bool
-		jsonOut   bool
-		colorMode = "auto"
-		branches  []string
-	)
+	opts := run.Options{Version: version, Out: os.Stdout}
+	colorMode := "auto"
+	var showVersion bool
 
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "--dry-run":
-			dryRun = true
-		case a == "--worktrees":
-			worktrees = true
-		case a == "--json":
-			jsonOut = true
-		case a == "--no-color":
-			colorMode = "never"
-		case a == "--color":
-			if i+1 >= len(args) {
-				return usageErr("--color needs a value")
-			}
-			i++
-			colorMode = args[i]
-		case strings.HasPrefix(a, "--color="):
-			colorMode = strings.TrimPrefix(a, "--color=")
-		case a == "--base":
-			if i+1 >= len(args) {
-				return usageErr("--base needs a value")
-			}
-			i++
-			base = args[i]
-		case strings.HasPrefix(a, "--base="):
-			base = strings.TrimPrefix(a, "--base=")
-		case a == "--timeout":
-			if i+1 >= len(args) {
-				return usageErr("--timeout needs a value")
-			}
-			i++
-			d, err := time.ParseDuration(args[i])
-			if err != nil {
-				return usageErr("bad --timeout: " + err.Error())
-			}
-			timeout = d
-		case strings.HasPrefix(a, "--timeout="):
-			d, err := time.ParseDuration(strings.TrimPrefix(a, "--timeout="))
-			if err != nil {
-				return usageErr("bad --timeout: " + err.Error())
-			}
-			timeout = d
-		case a == "-h" || a == "--help":
+	fs := flag.NewFlagSet("mergecheck", flag.ContinueOnError)
+	fs.SetOutput(io.Discard) // errors are printed by usageErr
+	fs.StringVar(&opts.Base, "base", "", "")
+	fs.DurationVar(&opts.Timeout, "timeout", 0, "")
+	fs.BoolVar(&opts.DryRun, "dry-run", false, "")
+	fs.BoolVar(&opts.Worktrees, "worktrees", false, "")
+	fs.BoolVar(&opts.JSON, "json", false, "")
+	fs.StringVar(&colorMode, "color", colorMode, "")
+	fs.BoolFunc("no-color", "", func(string) error { colorMode = "never"; return nil })
+	fs.BoolVar(&showVersion, "version", false, "")
+	fs.BoolVar(&showVersion, "v", false, "")
+
+	// The flag package stops at the first branch name, so parse again after it.
+	for rest := args; ; rest = fs.Args()[1:] {
+		err := fs.Parse(rest)
+		if errors.Is(err, flag.ErrHelp) {
 			usage(os.Stdout)
-			return 0
-		case a == "-v" || a == "--version":
-			fmt.Fprintf(os.Stdout, "mergecheck %s\n", version)
-			return 0
-		case strings.HasPrefix(a, "-"):
-			return usageErr(fmt.Sprintf("unknown flag %q", a))
-		default:
-			branches = append(branches, a)
+			return run.ExitPass
 		}
+		if err != nil {
+			return usageErr(err.Error())
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		opts.Branches = append(opts.Branches, fs.Arg(0))
 	}
 
-	if len(branches) == 0 && !worktrees {
+	if showVersion {
+		fmt.Printf("mergecheck %s\n", version)
+		return run.ExitPass
+	}
+	if len(opts.Branches) == 0 && !opts.Worktrees {
 		usage(os.Stderr)
 		return run.ExitUsage
 	}
+	opts.Color = colorEnabled(colorMode)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// SIGINT, SIGTERM and SIGHUP cancel the context. Every git command and the test run honour it,
-	// and the deferred worktree cleanup in the run package still executes, so an
-	// interrupt leaves nothing behind.
-	var interrupted atomic.Bool
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	// These signals cancel the context. Every git command and the test run honour
+	// it, and the deferred worktree cleanup in the run package still executes, so
+	// an interrupt leaves nothing behind.
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	// Leave SIGHUP alone under nohup, where it is already ignored.
 	if !signal.Ignored(syscall.SIGHUP) {
-		signal.Notify(sigCh, syscall.SIGHUP)
+		signals = append(signals, syscall.SIGHUP)
 	}
-	defer signal.Stop(sigCh)
-	go func() {
-		<-sigCh
-		interrupted.Store(true)
-		cancel()
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
+	defer stop()
 
-	opts := run.Options{
-		Branches:    branches,
-		Base:        base,
-		Timeout:     timeout,
-		DryRun:      dryRun,
-		Worktrees:   worktrees,
-		JSON:        jsonOut,
-		Color:       colorEnabled(colorMode),
-		Version:     version,
-		Interrupted: interrupted.Load,
-		Out:         os.Stdout,
-		Err:         os.Stderr,
-	}
 	return run.Run(ctx, opts)
 }
 

@@ -136,7 +136,7 @@ func TestWorktreeAddRemove(t *testing.T) {
 	if err := WorktreeAdd(ctx, dir, wt, base); err != nil {
 		t.Fatalf("WorktreeAdd: %v", err)
 	}
-	paths, err := WorktreeList(ctx, dir)
+	paths, err := Worktrees(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestWorktreeAddRemove(t *testing.T) {
 	if err := WorktreeRemove(ctx, dir, wt); err != nil {
 		t.Fatalf("WorktreeRemove: %v", err)
 	}
-	paths, err = WorktreeList(ctx, dir)
+	paths, err = Worktrees(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
