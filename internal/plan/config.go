@@ -29,7 +29,7 @@ func ParseConfig(content string) (Config, error) {
 			return c, fmt.Errorf("%s must be a quoted string, e.g. %s = \"npm test\"", k, k)
 		}
 	}
-	c.Test, _ = ParseTomlTest(content)
+	c.Test, _ = parseString(content, "test")
 	c.Setup, _ = parseString(content, "setup")
 
 	lines := strings.Split(content, "\n")
@@ -45,6 +45,37 @@ func ParseConfig(content string) (Config, error) {
 		c.Copy = list
 	}
 	return c, nil
+}
+
+// parseString extracts the `key = "..."` string from a .mergecheck.toml. It
+// scans every line, so the key may sit at the top level or inside a table, and
+// it reads only the quoted value, so trailing comments and '#' inside the value
+// are handled correctly.
+func parseString(content, key string) (string, bool) {
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != key {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		quote := v[0]
+		if quote != '"' && quote != '\'' {
+			continue // not a string value
+		}
+		end := closingQuote(v)
+		if end < 0 {
+			continue // unterminated string
+		}
+		return v[1:end], true
+	}
+	return "", false
 }
 
 var errCopy = errors.New(`copy must be an array of quoted strings, e.g. copy = [".env"]`)

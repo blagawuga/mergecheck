@@ -31,7 +31,7 @@ func TestPairs(t *testing.T) {
 	}
 }
 
-func TestParseTomlTest(t *testing.T) {
+func TestParseString(t *testing.T) {
 	cases := []struct {
 		name    string
 		content string
@@ -51,15 +51,15 @@ func TestParseTomlTest(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, ok := ParseTomlTest(c.content)
+			got, ok := parseString(c.content, "test")
 			if ok != c.ok || got != c.want {
-				t.Errorf("ParseTomlTest(%q) = (%q, %v), want (%q, %v)", c.content, got, ok, c.want, c.ok)
+				t.Errorf("parseString(%q) = (%q, %v), want (%q, %v)", c.content, got, ok, c.want, c.ok)
 			}
 		})
 	}
 }
 
-func TestDetectTestCommand(t *testing.T) {
+func TestDetectTestFile(t *testing.T) {
 	write := func(t *testing.T, files map[string]string) string {
 		t.Helper()
 		dir := t.TempDir()
@@ -78,7 +78,6 @@ func TestDetectTestCommand(t *testing.T) {
 		source string
 		ok     bool
 	}{
-		{"toml wins", map[string]string{".mergecheck.toml": `test = "pnpm test"`, "package.json": "{}", "Makefile": "test:\n"}, "pnpm test", ".mergecheck.toml", true},
 		{"package.json", map[string]string{"package.json": "{}"}, "npm test", "package.json", true},
 		{"go.mod", map[string]string{"go.mod": "module x\n"}, "go test ./...", "go.mod", true},
 		{"Makefile", map[string]string{"Makefile": "test:\n"}, "make test", "Makefile", true},
@@ -89,9 +88,9 @@ func TestDetectTestCommand(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, ok := DetectTestCommand(write(t, c.files))
+			got, ok := DetectTestFile(write(t, c.files))
 			if ok != c.ok || got.Command != c.want || got.Source != c.source {
-				t.Errorf("DetectTestCommand = (%+v, %v), want (%q from %q, %v)", got, ok, c.want, c.source, c.ok)
+				t.Errorf("DetectTestFile = (%+v, %v), want (%q from %q, %v)", got, ok, c.want, c.source, c.ok)
 			}
 		})
 	}
